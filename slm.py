@@ -1,4 +1,4 @@
-import pyopencl as opencl
+﻿import pyopencl as opencl
 import pyopencl.cltypes as clypes
 import numpy
 import random
@@ -6,7 +6,7 @@ from math import *
 
 coext = opencl.create_some_context(answers=[open("anser.txt").read()])
 
-string = "elif"
+string = "şahin "
 volary = "".join(list(set(string)))
 mbedin = {char: volary.index(char) for char in string}
 
@@ -22,7 +22,7 @@ def zerocopa(shape, adiid=False, dtype=clypes.half):
     cl_buf.c_array = host_array
     return cl_buf
 
-opt_length = len(string)*2
+opt_length = len(string)*4
 rank=2
 vo_size=len(volary)
 
@@ -54,7 +54,7 @@ redue = lambda souce, value, fn, case="1": f"""
     """
 
 init = f"""
-    global half (*weights){"".join(f"[{dimen}]" for dimen in weights.shape[1:])} = (global half (*){"".join(f"[{dimen}]" for dimen in weights.shape[1:])})_weights;
+    global half (*weights){"".join(f"[{dimen}]" for dimen in weights.shape[1:])} = _weights;
 
     int locl0 = get_local_id(0);
     int locl1 = get_local_id(1);
@@ -183,16 +183,17 @@ kernel void train (global half* _weights, char input, char coect, global half* _
     global half (*debug){"".join(f"[{dimen}]" for dimen in debug.shape[1:])} = (global half (*){"".join(f"[{dimen}]" for dimen in debug.shape[1:])})_debug;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    local half gadien[{vo_size}];
+    local half z_gadien[{vo_size}];
+    local half w_gadien{"".join(f"[{dimen}]" for dimen in weights.shape)};
     if (!locl0)
-    {{
-        //debug[locl1][0] = z[0][locl1] - (locl1==coect);
+        z_gadien[locl1] = z[0][locl1] - (locl1==coect),
         debug[locl1][0] = z[0][locl1];
-        debug[locl1][1] = weights[1][locl1][1];
-
-        gadien[locl1] = z[0][locl1] - (locl1==coect);
-        weights[1][locl1][1] -= gadien[locl1] * weights[1][input][0];
-        weights[0][locl1][1] -= gadien[locl1] * weights[0][input][0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (locl0<{rank})
+    {{
+        w_gadien[locl0][locl1][1] = z_gadien[locl1] * weights[locl0][input][0];
+        
+        weights[locl0][locl1][1] -= w_gadien[locl0][locl1][1];
     }}
     /*
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -233,7 +234,7 @@ for _ in range(999):
         #print(f"inference sequence {output.c_array}")
         #print(f"Weights after training \n{weights.c_array}")
     print(f"decoded output sequence: {decoded} error:{loss_value}")
-    if loss_value < -44:
+    if loss_value < -88:
         print(f"volary: *{volary}*")
         for nex in range(len(string)):
             train(queue, (max(rank,3), vo_size), None, weights, clypes.char(mbedin[string[nex]]), clypes.char(mbedin[string[(nex+1)%len(string)]]), debug).wait()
