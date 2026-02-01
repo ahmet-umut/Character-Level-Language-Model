@@ -22,7 +22,7 @@ def zerocopa(shape, adiid=False, dtype=clypes.half):
     cl_buf.c_array = host_array
     return cl_buf
 
-opt_length = 55
+opt_length = len(string)*2
 rank=2
 vo_size=len(volary)
 
@@ -39,27 +39,22 @@ queue = opencl.CommandQueue(coext, properties=opencl.command_queue_properties.OU
 # lower bound: 1.0003 - upper bound: 2.3414
 alpha = 1.5
 # Reduction macro. Reduces to reddt[0] in log(opspe steps.)
-redue = lambda souce, value, fn: f"""
-    if (locl1 < {next_power_of_2 - vo_size})
+redue = lambda souce, value, fn, case="1": f"""
+    if ({case} && locl1 < {next_power_of_2 - vo_size})
         {souce}[{vo_size}+locl1] = {value};
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (locl1%2 == 0)
-    {{
+    if ({case} && locl1%2 == 0)
         reddt[locl0][locl1] = {fn}({souce}[locl1], {souce}[locl1+1]);
-
-        //{( depth := ceil(log2(vo_size)) )}
-        {"".join(f"""
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (locl1%{2**(n+1)} == 0)
-        {{
-            reddt[locl0][locl1] = {fn}(reddt[locl0][locl1], reddt[locl0][locl1+{2**n}]);
-            """ for n in range(1, depth)) }
-        { "}"*(depth-1) }
-    }}
+    //{( depth := ceil(log2(vo_size)) )}
+    {"".join(f"""
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if ({case} && locl1%{2**(n+1)} == 0)
+        reddt[locl0][locl1] = {fn}(reddt[locl0][locl1], reddt[locl0][locl1+{2**n}]);
+    """ for n in range(1, depth)) }
     """
 
 init = f"""
-    global half (*weights){"".join(f"[{dimen}]" for dimen in weights.shape[1:])} = _weights;
+    global half (*weights){"".join(f"[{dimen}]" for dimen in weights.shape[1:])} = (global half (*){"".join(f"[{dimen}]" for dimen in weights.shape[1:])})_weights;
 
     int locl0 = get_local_id(0);
     int locl1 = get_local_id(1);
@@ -68,7 +63,7 @@ init = f"""
     //{( next_power_of_2 := 2**ceil(log2(vo_size)) )} //next power of 2 from vo_se
     local half preactivation[{rank}][{vo_size}];
     local half linop[{next_power_of_2}], scors[{next_power_of_2}];
-    local half reddt[3][{vo_size//2+1}];
+    local half reddt[3][{next_power_of_2}];
     local half tau,taumn,taumx, z[3][{next_power_of_2}], Z; //for finding tau in alpha-entmax
     local int converged;
     """
@@ -85,11 +80,8 @@ irloop = lambda iptnex=None: f"""
     // find tau for alpha entmax:
 
     //initialize
-    if (!locl0)
-    {{
-        barrier(CLK_LOCAL_MEM_FENCE);
-        {redue("linop", "-HUGE_VAL", "max")}
-    }}
+    barrier(CLK_LOCAL_MEM_FENCE);
+    {redue("linop", "-HUGE_VAL", "max", "!locl0")}
     barrier(CLK_LOCAL_MEM_FENCE);
     if (!locl)
     {{
@@ -136,7 +128,7 @@ irloop = lambda iptnex=None: f"""
     }}
     """
 
-kernel = f"""
+kerns = f"""
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #define add(a,b) ((a)+(b))
 
@@ -144,7 +136,7 @@ kernel void infer (global half* _weights, global int* output)
 {{
     constant half random[] = {{{", ".join(f"{numpy.random.rand():f}h" for _ in range(opt_length))}}};
     {init}
-    local int cf_rt[{next_power_of_2//2}];
+    local int cf_rt[{next_power_of_2}];
     {{{ "} barrier(CLK_LOCAL_MEM_FENCE); {".join(
         irloop(iptnex) + 
         f"""
@@ -152,20 +144,16 @@ kernel void infer (global half* _weights, global int* output)
             z[0][{vo_size}+locl1] = 0;
         barrier(CLK_LOCAL_MEM_FENCE);
         if (!locl0 && locl1%2 == 0)
-        {{
-            reddt[0][locl1] = z[0][locl1] + z[0][locl1+1];
+            reddt[0][locl1] = z[0][locl1] + z[0][locl1+1],
             cf_rt[locl1] = random[{iptnex}] * reddt[0][locl1] < z[0][locl1] ? locl1 : locl1+1;
+        //{( depth := ceil(log2(vo_size))-1 )}
+        {"".join(f"""
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (!locl0 && locl1%{2**(n+1)} == 0)
+            reddt[0][locl1] = reddt[0][locl1] + reddt[0][locl1+{2**n}],
+            cf_rt[locl1] = random[{iptnex}] * reddt[0][locl1] > reddt[0][locl1+{2**n}] ? cf_rt[locl1] : cf_rt[locl1+{2**n}];
+        """ for n in range(1, depth+1)) }
 
-            //{( depth := ceil(log2(vo_size))-1 )}
-            {"".join(f"""
-            barrier(CLK_LOCAL_MEM_FENCE);
-            if (locl1%{2**(n+1)} == 0)
-            {{
-                reddt[0][locl1] = reddt[0][locl1] + reddt[0][locl1+{2**n}];
-                cf_rt[locl1] = random[{iptnex}] * reddt[0][locl1] > reddt[0][locl1+{2**n}] ? cf_rt[locl1] : cf_rt[locl1+{2**n}];
-                """ for n in range(1, depth+1)) }
-            { "}"*depth }
-        }}
         if (!locl)
             output[{iptnex+1}] = cf_rt[0];
         """
@@ -181,13 +169,11 @@ kernel void loss (global half* _weights, char input, char coect, global half* er
     // alpha-entmax loss
     local half array[{vo_size}];
     if (!locl0)
-    {{
         array[locl1] = (z[0][locl1] - (locl1==coect)) * scors[locl1] + (z[0][locl1] - pow(z[0][locl1], {alpha}h));
-        barrier(CLK_LOCAL_MEM_FENCE);
-        {redue("array", "0.0h", "add")}
-        if (!locl)
-            error[0] = reddt[0][0] / {alpha * (alpha - 1)}h;
-    }}
+    barrier(CLK_LOCAL_MEM_FENCE);
+    {redue("array", "0.0h", "add", "!locl0")}
+    if (!locl)
+        error[0] = reddt[0][0] / {alpha * (alpha - 1)}h;
 }}
 kernel void train (global half* _weights, char input, char coect, global half* _debug)
 {{
@@ -224,17 +210,16 @@ kernel void train (global half* _weights, char input, char coect, global half* _
 }}
 """
 
-print(kernel)
-
-prg = opencl.Program(coext, kernel).build()
+print(kerns)
+print("building kernels...")
+prg = opencl.Program(coext, kerns).build()
 infer = prg.infer
 loss = prg.loss
 train = prg.train
 
-#print(f"Weights \n{weights.host_array}")
 print(f"volary: *{volary}*")
 
-for _ in range(9999):
+for _ in range(999):
     loss_value = 0
     for ipt,coect in random.sample([string[nex] + string[(nex+1)%len(string)] for nex in range(len(string))], len(string)):
         #run kernels
@@ -248,7 +233,7 @@ for _ in range(9999):
         #print(f"inference sequence {output.c_array}")
         #print(f"Weights after training \n{weights.c_array}")
     print(f"decoded output sequence: {decoded} error:{loss_value}")
-    if loss_value < -99:
+    if loss_value < -44:
         print(f"volary: *{volary}*")
         for nex in range(len(string)):
             train(queue, (max(rank,3), vo_size), None, weights, clypes.char(mbedin[string[nex]]), clypes.char(mbedin[string[(nex+1)%len(string)]]), debug).wait()
