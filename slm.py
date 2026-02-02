@@ -37,7 +37,7 @@ output.c_array[0] = mbedin[string[0]]
 queue = opencl.CommandQueue(coext, properties=opencl.command_queue_properties.OUT_OF_ORDER_EXEC_MODE_ENABLE)
 
 # lower bound: 1.0003 - upper bound: 2.3414
-alpha = 1.5
+alpha = 1.4
 # Reduction macro. Reduces to reddt[0] in log(opspe steps.)
 redue = lambda souce, value, fn, case="1": f"""
     if ({case} && locl1 < {next_power_of_2 - vo_size})
@@ -137,6 +137,9 @@ kernel void infer (global half* _weights, global int* output)
     constant half random[] = {{{", ".join(f"{numpy.random.rand():f}h" for _ in range(opt_length))}}};
     {init}
     local int cf_rt[{next_power_of_2}];
+    if (!locl0 && locl1 < {next_power_of_2 - vo_size})
+        cf_rt[{vo_size}+locl1] = 0;
+    barrier(CLK_LOCAL_MEM_FENCE);
     {{{ "} barrier(CLK_LOCAL_MEM_FENCE); {".join(
         irloop(iptnex) + 
         f"""
@@ -183,31 +186,24 @@ kernel void train (global half* _weights, char input, char coect, global half* _
     global half (*debug){"".join(f"[{dimen}]" for dimen in debug.shape[1:])} = (global half (*){"".join(f"[{dimen}]" for dimen in debug.shape[1:])})_debug;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    local half z_gadien[{vo_size}];
-    local half w_gadien{"".join(f"[{dimen}]" for dimen in weights.shape)};
-    if (!locl0)
+    local half z_gadien[{vo_size}]; local half w1i_gadien[{rank}][{next_power_of_2}];
+    if (locl0=={rank})
         z_gadien[locl1] = z[0][locl1] - (locl1==coect),
         debug[locl1][0] = z[0][locl1];
     barrier(CLK_LOCAL_MEM_FENCE);
+
+    #define leaing .1h
     if (locl0<{rank})
     {{
-        w_gadien[locl0][locl1][1] = z_gadien[locl1] * weights[locl0][input][0];
-        
-        weights[locl0][locl1][1] -= w_gadien[locl0][locl1][1];
+        w1i_gadien[locl0][locl1] = z_gadien[locl1] * weights[locl0][locl1][1];
+        weights[locl0][locl1][1] -= z_gadien[locl1] * weights[locl0][input][0] * leaing;
     }}
     /*
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (!locl)
-    {{
-        debug[0][1] = weights[1][input][0];
-        debug[1][1] = weights[1][2][1];
-
-        //weights[1][2][1] -= gadien[2] * weights[1][input][0];
-
-        debug[2][1] = weights[1][2][1];
-        debug[3][1] = z[0][coect];
-    }}
-    */
+    {redue("w1i_gadien[locl0]", "0.0h", "add", f"locl0<{rank}")}
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (locl0<{rank})
+        weights[locl0][input][0] -= reddt[locl0][0] * leaing;
 }}
 """
 
@@ -220,21 +216,26 @@ train = prg.train
 
 print(f"volary: *{volary}*")
 
-for _ in range(999):
-    loss_value = 0
+for _ in range(111):
+    losses = []
     for ipt,coect in random.sample([string[nex] + string[(nex+1)%len(string)] for nex in range(len(string))], len(string)):
         #run kernels
         infer(queue, (max(rank,3), vo_size), None, weights, output)
         loss(queue, (max(rank,3), vo_size), None, weights, clypes.char(mbedin[ipt]), clypes.char(mbedin[coect]), error)
         train(queue, (max(rank,3), vo_size), None, weights, clypes.char(mbedin[ipt]), clypes.char(mbedin[coect]), debug)
         queue.finish()
-        loss_value += error.c_array[0]
+        losses.append(error.c_array[0])
         ##
+        try:
         decoded = ''.join(volary[output.c_array[i]] for i in range(opt_length+1))
+        except IndexError:
+            print(f"IndexError with output.c_array: {output.c_array}")
+            print(f"train Debug: \n{debug.c_array}")
+            break
         #print(f"inference sequence {output.c_array}")
         #print(f"Weights after training \n{weights.c_array}")
-    print(f"decoded output sequence: {decoded} error:{loss_value}")
-    if loss_value < -88:
+    print(f"decoded output sequence: {decoded} error:{sum(losses)}")
+    if all(lossv < -99 for lossv in losses):
         print(f"volary: *{volary}*")
         for nex in range(len(string)):
             train(queue, (max(rank,3), vo_size), None, weights, clypes.char(mbedin[string[nex]]), clypes.char(mbedin[string[(nex+1)%len(string)]]), debug).wait()
