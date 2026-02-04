@@ -37,7 +37,7 @@ output.c_array[0] = mbedin[string[0]]
 queue = opencl.CommandQueue(coext, properties=opencl.command_queue_properties.OUT_OF_ORDER_EXEC_MODE_ENABLE)
 
 # lower bound: 1.004 - upper bound: 200
-alpha = 1.9
+alpha = 1.5
 # Reduction macro. Reduces to reddt[loclx][0] in log(opspe steps.)
 redue = lambda souce, value, fn, case="true", dimens=("locl0","locl1"): f"""
     //{( dimen0 := dimens[0] )}
@@ -105,15 +105,12 @@ irloop = f"""
         if (!thd_n)
         {{
             half f = reddt[0][0] - 1;
-            if (fabs(f) > .3h)
-            {{
-                if (f < 0)
-                    taumx = tau;  // sum < 1 means tau too high
-                else
-                    taumn = tau;  // sum > 1 means tau too low
-                tau = (taumn+taumx)/2;
-            }}
+            if (f < 0)
+                taumx = tau;  // sum < 1 means tau too high
             else
+                taumn = tau;  // sum > 1 means tau too low
+            tau = (taumn+taumx)/2;
+            if (fabs(f) < 0.3h || tau == taumn || tau == taumx)  // stop if half precision limit is reached
                 converged = true;
         }}
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -196,7 +193,7 @@ kernel void train (global half* _weights, char input, char coect, global half* _
         debug[locl1][0] = f[0][locl1];
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    #define leaing 0.5h
+    #define leaing 0.3h
     w1i_gadien[locl0][locl1] = z_gadien[locl1] * weights[locl0][locl1][1];
     weights[locl0][locl1][1] -= z_gadien[locl1] * weights[locl0][input][0] * leaing;
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -215,7 +212,8 @@ train = prg.train
 
 print(f"volary: *{volary}*")
 
-for _ in range(9999):
+earst=0
+for _ in range(777):
     losses = []
     for ipt,coect in random.sample([string[nex] + string[(nex+1)%len(string)] for nex in range(len(string))], len(string)):
         #run kernels
@@ -234,17 +232,16 @@ for _ in range(9999):
         #print(f"inference sequence {output.c_array}")
         #print(f"Weights after training \n{weights.c_array}")
     print(f"decoded output sequence: {decoded} error:{sum(losses)}")
-    if all(lossv <= -1 for lossv in losses):
+    if all(lossv < 1.01 for lossv in losses):
+        earst=1
         print("Training complete.")
-        #break
         print(f"volary: *{volary}*")
         for nex in range(len(string)):
             train(queue, thdns, None, weights, clypes.char(mbedin[string[nex]]), clypes.char(mbedin[string[(nex+1)%len(string)]]), debug).wait()
             print(f"train Debug: \n{debug.c_array}")
         break
-"""
-print(f"volary: *{volary}*")
-for nex in range(len(string)):
-    train(queue, thdns, None, weights, clypes.char(mbedin[string[nex]]), clypes.char(mbedin[string[(nex+1)%len(string)]]), debug).wait()
-    print(f"train Debug: \n{debug.c_array}")
-"""
+if not earst:
+    print(f"volary: *{volary}*")
+    for nex in range(len(string)):
+        train(queue, thdns, None, weights, clypes.char(mbedin[string[nex]]), clypes.char(mbedin[string[(nex+1)%len(string)]]), debug).wait()
+        print(f"train Debug: \n{debug.c_array}")
