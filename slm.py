@@ -129,26 +129,27 @@ kernel void infer (global half* _weights, global int* output)
     local int cf_rt[{next_power_of_2}];
     if (!locl0 && locl1 < {next_power_of_2 - vo_size})
         cf_rt[{vo_size}+locl1] = 0;
-    {{{ "} barrier(CLK_LOCAL_MEM_FENCE); {".join(f"""
-        temporary[locl1][locl0] = weights[locl0][output[{iptnex}]][0] * weights[locl0][locl1][1];
+    for (char iptn=0; iptn<{opt_length}; iptn++)
+    {{
+        temporary[locl1][locl0] = weights[locl0][output[iptn]][0] * weights[locl0][locl1][1];
         {irloop}
         if (!locl0 && locl1 < {next_power_of_2 - vo_size})
             f[0][{vo_size}+locl1] = 0;
         barrier(CLK_LOCAL_MEM_FENCE);
         if (!locl0 && locl1%2 == 0)
             reddt[0][locl1] = f[0][locl1] + f[0][locl1+1],
-            cf_rt[locl1] = random[{iptnex}] * reddt[0][locl1] < f[0][locl1] ? locl1 : locl1+1;
+            cf_rt[locl1] = random[iptn] * reddt[0][locl1] < f[0][locl1] ? locl1 : locl1+1;
         //{( depth := ceil(log2(vo_size))-1 )}
         {"".join(f"""
         barrier(CLK_LOCAL_MEM_FENCE);
         if (!locl0 && locl1%{2**(n+1)} == 0)
             reddt[0][locl1] = reddt[0][locl1] + reddt[0][locl1+{2**n}],
-            cf_rt[locl1] = random[{iptnex}] * reddt[0][locl1] > reddt[0][locl1+{2**n}] ? cf_rt[locl1] : cf_rt[locl1+{2**n}];
+            cf_rt[locl1] = random[iptn] * reddt[0][locl1] > reddt[0][locl1+{2**n}] ? cf_rt[locl1] : cf_rt[locl1+{2**n}];
         """ for n in range(1, depth+1)) }
 
         if (!thd_n)
-            output[{iptnex+1}] = cf_rt[0];
-    """ for iptnex in range(opt_length))}}}
+            output[iptn+1] = cf_rt[0];
+    }}
 }}
 kernel void loss (global half* _weights, char input, char coect, global half* error)
 {{
@@ -217,29 +218,26 @@ for _ in range(777):
     losses = []
     for ipt,coect in random.sample([string[nex] + string[(nex+1)%len(string)] for nex in range(len(string))], len(string)):
         #run kernels
-        infer(queue, thdns, None, weights, output)
         loss(queue, thdns, None, weights, clypes.char(mbedin[ipt]), clypes.char(mbedin[coect]), error)
         train(queue, thdns, None, weights, clypes.char(mbedin[ipt]), clypes.char(mbedin[coect]), debug)
         queue.finish()
         losses.append(error.c_array[0])
-        ##
-        try:
-            decoded = ''.join(volary[output.c_array[i]] for i in range(opt_length+1))
-        except IndexError:
-            print(f"IndexError with output.c_array: {output.c_array}")
-            print(f"train Debug: \n{debug.c_array}")
-            break
-        #print(f"inference sequence {output.c_array}")
-        #print(f"Weights after training \n{weights.c_array}")
+    infer(queue, thdns, None, weights, output).wait()
+    try:
+        decoded = ''.join(volary[output.c_array[i]] for i in range(opt_length+1))
+    except IndexError:
+        print(f"IndexError with output.c_array: {output.c_array}")
+        print(f"train Debug: \n{debug.c_array}")
+        break
     print(f"decoded output sequence: {decoded} error:{sum(losses)}")
-    if all(lossv < 1.01 for lossv in losses):
+    if all(lossv < -4 for lossv in losses):
         earst=1
         print("Training complete.")
+        break
         print(f"volary: *{volary}*")
         for nex in range(len(string)):
             train(queue, thdns, None, weights, clypes.char(mbedin[string[nex]]), clypes.char(mbedin[string[(nex+1)%len(string)]]), debug).wait()
             print(f"train Debug: \n{debug.c_array}")
-        break
 if not earst:
     print(f"volary: *{volary}*")
     for nex in range(len(string)):
