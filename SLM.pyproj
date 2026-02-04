@@ -5,7 +5,7 @@
     <ProjectGuid>f2846fe6-92a3-487e-af6e-d5c607541ca2</ProjectGuid>
     <ProjectHome>
     </ProjectHome>
-    <StartupFile>slm.py</StartupFile>
+    <StartupFile>main.py</StartupFile>
     <SearchPath>
     </SearchPath>
     <WorkingDirectory>.</WorkingDirectory>
@@ -22,7 +22,7 @@
     <EnableUnmanagedDebugging>false</EnableUnmanagedDebugging>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="slm.py" />
+    <Compile Include="main.py" />
   </ItemGroup>
   <ItemGroup>
     <Content Include="anser.txt" />

@@ -11,7 +11,7 @@ volary = "".join(list(set(string)))
 mbedin = {char: volary.index(char) for char in string}
 
 #zero-copy array
-def zerocopa(shape, adiid=False, dtype=clypes.half):
+def array(shape, adiid=False, dtype=clypes.half):
     np_dtype = numpy.float16 if dtype == clypes.half else numpy.int32
     host_array = opencl.csvm_empty(coext, shape, np_dtype)  # no queue = uses internal in-order queue
     if adiid:
@@ -19,39 +19,39 @@ def zerocopa(shape, adiid=False, dtype=clypes.half):
     cl_buf = opencl.SVM(host_array)
     cl_buf.shape = shape
     cl_buf.dtype = dtype
-    cl_buf.c_array = host_array
+    cl_buf.cpu_array = host_array
     return cl_buf
 
 opt_length = len(string)*3
 rank=4 # embedding rank, min 3
 vo_size=len(volary)
 
-weights = zerocopa((rank,vo_size,2), 1)
-output = zerocopa((opt_length+1,), 0, clypes.int)
-error = zerocopa((1,))
-debug = zerocopa((vo_size,2))
+weights = array((rank,vo_size,2), 1)
+output = array((opt_length+1,), 0, clypes.int)
+error = array((1,))
+debug = array((vo_size,2))
 
-output.c_array[0] = mbedin[string[0]]
+output.cpu_array[0] = mbedin[string[0]]
 
 # Create out-of-order queue after SVM allocations
 queue = opencl.CommandQueue(coext, properties=opencl.command_queue_properties.OUT_OF_ORDER_EXEC_MODE_ENABLE)
 
 # lower bound: 1.004 - upper bound: 200
 alpha = 1.5
-# Reduction macro. Reduces to reddt[loclx][0] in log(opspe steps.)
-redue = lambda souce, value, fn, case="true", dimens=("locl0","locl1"): f"""
+# Reduction macro. Reduces to reduction_data[loclx][0] in log(opspe steps.)
+reduce = lambda souce, value, fn, case="true", dimens=("locl0","locl1"): f"""
     //{( dimen0 := dimens[0] )}
     //{( dimen1 := dimens[1] )}
     if ({case} && {dimen1} < {next_power_of_2 - vo_size})
         {souce}[{vo_size}+{dimen1}] = {value};
     barrier(CLK_LOCAL_MEM_FENCE);
     if ({case} && {dimen1}%2 == 0)
-        reddt[{dimen0}][{dimen1}] = {fn}({souce}[{dimen1}], {souce}[{dimen1}+1]);
+        reduction_data[{dimen0}][{dimen1}] = {fn}({souce}[{dimen1}], {souce}[{dimen1}+1]);
     //{( depth := ceil(log2(vo_size)) )}
     {"".join(f"""
     barrier(CLK_LOCAL_MEM_FENCE);
     if ({case} && {dimen1}%{2**(n+1)} == 0)
-        reddt[{dimen0}][{dimen1}] = {fn}(reddt[{dimen0}][{dimen1}], reddt[{dimen0}][{dimen1}+{2**n}]);
+        reduction_data[{dimen0}][{dimen1}] = {fn}(reduction_data[{dimen0}][{dimen1}], reduction_data[{dimen0}][{dimen1}+{2**n}]);
     """ for n in range(1, depth)) }
     """
 
@@ -69,26 +69,26 @@ init = f"""
     //{( next_power_of_2 := 2**ceil(log2(max(*thdns))) )} //next power of 2 of maximum of thread dimensions
     local half temporary[{vo_size}][{next_power_of_2}];
     local half scors[{next_power_of_2}];
-    local half reddt[{max(*thdns)}][{next_power_of_2}];
-    local half tau,taumn,taumx, f[3][{next_power_of_2}]; //data for finding tau in alpha-entmax
+    local half reduction_data[{max(*thdns)}][{next_power_of_2}];
+    local half tau,taumn,taumx, entmx[3][{next_power_of_2}]; //data for finding tau in alpha-entmax
     local bool converged;
     """
 irloop = f"""
     barrier(CLK_LOCAL_MEM_FENCE);
-    {redue("temporary[locl1]", "0.0h", "add", dimens=("locl1","locl0"))}
+    {reduce("temporary[locl1]", "0.0h", "add", dimens=("locl1","locl0"))}
     if (!locl0)
-        scors[locl1] = reddt[locl1][0] * {alpha-1}h;  // pre-scaled sum of inputs for entmax
+        scors[locl1] = reduction_data[locl1][0] * {alpha-1}h;  // pre-scaled sum of inputs for entmax
 
     // find tau for alpha entmax:
 
     //initialize
     barrier(CLK_LOCAL_MEM_FENCE);
-    {redue("scors", "-HUGE_VAL", "max", "!locl0")}
+    {reduce("scors", "-HUGE_VAL", "max", "!locl0")}
     barrier(CLK_LOCAL_MEM_FENCE);
     if (!thd_n)
     {{
-        taumn = reddt[0][0] - 1;
-        taumx = reddt[0][0] - pow({vo_size}.h, {1-alpha}h);
+        taumn = reduction_data[0][0] - 1;
+        taumx = reduction_data[0][0] - pow({vo_size}.h, {1-alpha}h);
         tau = (taumn + taumx) / 2;
         //converged = 0;
     }}
@@ -98,19 +98,19 @@ irloop = f"""
     while (true)
     {{
         if (!locl0)
-            f[locl0][locl1] = pow(max(0.h, scors[locl1] - tau), {1/(alpha - 1)}h - locl0);
+            entmx[locl0][locl1] = pow(max(0.h, scors[locl1] - tau), {1/(alpha - 1)}h - locl0);
         barrier(CLK_LOCAL_MEM_FENCE);
-        {redue("f[locl0]", "0.0h", "add", "true")}
+        {reduce("entmx[locl0]", "0.0h", "add", "true")}
 
         if (!thd_n)
         {{
-            half f = reddt[0][0] - 1;
-            if (f < 0)
+            half p = reduction_data[0][0] - 1;
+            if (p < 0)
                 taumx = tau;  // sum < 1 means tau too high
             else
                 taumn = tau;  // sum > 1 means tau too low
             tau = (taumn+taumx)/2;
-            if (fabs(f) < 0.3h || tau == taumn || tau == taumx)  // stop if half precision limit is reached
+            if (fabs(p) < 0.3h || tau == taumn || tau == taumx)  // stop if half precision limit is reached
                 converged = true;
         }}
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -126,32 +126,32 @@ kernel void infer (global half* _weights, global int* output)
 {{
     constant half random[] = {{{", ".join(f"{numpy.random.rand():f}h" for _ in range(opt_length))}}};
     {init}
-    local int cf_rt[{next_power_of_2}];
+    local int samples[{next_power_of_2}];
     if (!locl0 && locl1 < {next_power_of_2 - vo_size})
-        cf_rt[{vo_size}+locl1] = 0;
-    for (char iptn=0; iptn<{opt_length}; iptn++)
+        samples[{vo_size}+locl1] = 0;
+    for (char n=0; n<{opt_length}; n++)
     {{
-        temporary[locl1][locl0] = weights[locl0][output[iptn]][0] * weights[locl0][locl1][1];
+        temporary[locl1][locl0] = weights[locl0][output[n]][0] * weights[locl0][locl1][1];
         {irloop}
         if (!locl0 && locl1 < {next_power_of_2 - vo_size})
             f[0][{vo_size}+locl1] = 0;
         barrier(CLK_LOCAL_MEM_FENCE);
         if (!locl0 && locl1%2 == 0)
-            reddt[0][locl1] = f[0][locl1] + f[0][locl1+1],
-            cf_rt[locl1] = random[iptn] * reddt[0][locl1] < f[0][locl1] ? locl1 : locl1+1;
+            reduction_data[0][locl1] = f[0][locl1] + f[0][locl1+1],
+            samples[locl1] = random[n] * reduction_data[0][locl1] < f[0][locl1] ? locl1 : locl1+1;
         //{( depth := ceil(log2(vo_size))-1 )}
         {"".join(f"""
         barrier(CLK_LOCAL_MEM_FENCE);
         if (!locl0 && locl1%{2**(n+1)} == 0)
-            reddt[0][locl1] = reddt[0][locl1] + reddt[0][locl1+{2**n}],
-            cf_rt[locl1] = random[iptn] * reddt[0][locl1] > reddt[0][locl1+{2**n}] ? cf_rt[locl1] : cf_rt[locl1+{2**n}];
+            reduction_data[0][locl1] = reduction_data[0][locl1] + reduction_data[0][locl1+{2**n}],
+            samples[locl1] = random[n] * reduction_data[0][locl1] > reduction_data[0][locl1+{2**n}] ? samples[locl1] : samples[locl1+{2**n}];
         """ for n in range(1, depth+1)) }
 
         if (!thd_n)
-            output[iptn+1] = cf_rt[0];
+            output[n+1] = samples[0];
     }}
 }}
-kernel void loss (global half* _weights, char input, char coect, global half* error)
+kernel void loss (global half* _weights, char input, char correct, global half* error)
 {{
     {init}
     temporary[locl1][locl0] = weights[locl0][input][0] * weights[locl0][locl1][1];
@@ -163,44 +163,33 @@ kernel void loss (global half* _weights, char input, char coect, global half* er
     if (!locl0)
         array[locl1] = f[0][locl1] * scors[locl1] / {alpha-1}h + (f[0][locl1] - pow(f[0][locl1], {alpha}h)) / {alpha*(alpha-1)};
     barrier(CLK_LOCAL_MEM_FENCE);
-    {redue("array", "0.0h", "add", "locl0==0")}
+    {reduce("array", "0.0h", "add", "locl0==0")}
     if (!thd_n)
-        error[0] = reddt[0][0] - scors[coect] / {alpha - 1}h;
+        error[0] = reduction_data[0][0] - scors[correct] / {alpha - 1}h;
         
 }}
-kernel void train (global half* _weights, char input, char coect, global half* _debug)
+kernel void train (global half* _weights, char input, char correct, global half* _debug)
 {{
     {init}
     temporary[locl1][locl0] = weights[locl0][input][0] * weights[locl0][locl1][1];
     {irloop}
 
-    /*
-    // do not update if the model is already confident enough about the correct class
-    local bool erate;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (!locl0)
-        erate = (1-f[0][coect]) * scors[coect] >= { vo_size * (alpha-1) / alpha**(alpha/(alpha-1)) }h;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (erate)
-        return;
-    */
-
     global half (*debug){"".join(f"[{dimen}]" for dimen in debug.shape[1:])} = (global half (*){"".join(f"[{dimen}]" for dimen in debug.shape[1:])})_debug;
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    local half z_gadien[{vo_size}]; local half w1i_gadien[{rank}][{next_power_of_2}];
+    local half z_gradient[{vo_size}]; local half w1i_gradient[{rank}][{next_power_of_2}];
     if (!locl0)
-        z_gadien[locl1] = f[0][locl1] - (locl1==coect),
+        z_gradient[locl1] = f[0][locl1] - (locl1==coect),
         debug[locl1][0] = f[0][locl1];
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    #define leaing 0.3h
-    w1i_gadien[locl0][locl1] = z_gadien[locl1] * weights[locl0][locl1][1];
-    weights[locl0][locl1][1] -= z_gadien[locl1] * weights[locl0][input][0] * leaing;
+    #define learning_rate 0.3h
+    w1i_gradient[locl0][locl1] = z_gradient[locl1] * weights[locl0][locl1][1];
+    weights[locl0][locl1][1] -= z_gradient[locl1] * weights[locl0][input][0] * learning_rate;
     barrier(CLK_LOCAL_MEM_FENCE);
-    {redue("w1i_gadien[locl0]", "0.0h", "add")}
+    {reduce("w1i_gradient[locl0]", "0.0h", "add")}
     barrier(CLK_LOCAL_MEM_FENCE);
-    weights[locl0][input][0] -= reddt[locl0][0] * leaing;
+    weights[locl0][input][0] -= reduction_data[locl0][0] * learning_rate;
 }}
 """
 
@@ -211,35 +200,29 @@ infer = prg.infer
 loss = prg.loss
 train = prg.train
 
-print(f"volary: *{volary}*")
+print(f"vocabulary: *{volary}*")
 
-earst=0
+earst=0 #early stop
 for _ in range(777):
     losses = []
-    for ipt,coect in random.sample([string[nex] + string[(nex+1)%len(string)] for nex in range(len(string))], len(string)):
-        #run kernels
-        loss(queue, thdns, None, weights, clypes.char(mbedin[ipt]), clypes.char(mbedin[coect]), error)
-        train(queue, thdns, None, weights, clypes.char(mbedin[ipt]), clypes.char(mbedin[coect]), debug)
+    for ipt,correct in random.sample([string[nex] + string[(nex+1)%len(string)] for nex in range(len(string))], len(string)):
+        loss(queue, thdns, None, weights, clypes.char(mbedin[ipt]), clypes.char(mbedin[correct]), error)
+        train(queue, thdns, None, weights, clypes.char(mbedin[ipt]), clypes.char(mbedin[correct]), debug)
         queue.finish()
-        losses.append(error.c_array[0])
+        losses.append(error.cpu_array[0])
     infer(queue, thdns, None, weights, output).wait()
-    try:
-        decoded = ''.join(volary[output.c_array[i]] for i in range(opt_length+1))
-    except IndexError:
-        print(f"IndexError with output.c_array: {output.c_array}")
-        print(f"train Debug: \n{debug.c_array}")
-        break
+    decoded = ''.join(volary[output.cpu_array[i]] for i in range(opt_length+1))
     print(f"decoded output sequence: {decoded} error:{sum(losses)}")
     if all(lossv < -4 for lossv in losses):
         earst=1
         print("Training complete.")
         break
-        print(f"volary: *{volary}*")
+        print(f"vocabulary: *{volary}*")
         for nex in range(len(string)):
             train(queue, thdns, None, weights, clypes.char(mbedin[string[nex]]), clypes.char(mbedin[string[(nex+1)%len(string)]]), debug).wait()
-            print(f"train Debug: \n{debug.c_array}")
+            print(f"train Debug: \n{debug.cpu_array}")
 if not earst:
-    print(f"volary: *{volary}*")
+    print(f"vocabulary: *{volary}*")
     for nex in range(len(string)):
         train(queue, thdns, None, weights, clypes.char(mbedin[string[nex]]), clypes.char(mbedin[string[(nex+1)%len(string)]]), debug).wait()
-        print(f"train Debug: \n{debug.c_array}")
+        print(f"train Debug: \n{debug.cpu_array}")
