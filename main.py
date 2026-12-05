@@ -6,7 +6,8 @@ from math import *
 
 coext = opencl.create_some_context(answers=[open("anser.txt").read()])
 
-string = "ömer_fatih.soylu "
+string = "İsmethan "
+#"The_quick.brown,lazy "
 volary = "".join(list(set(string)))
 mbedin = {char: volary.index(char) for char in string}
 
@@ -23,7 +24,7 @@ def array(shape, adiid=False, dtype=clypes.half):
     return cl_buf
 
 opt_length = len(string)*3
-rank=4 # embedding rank, min 3
+rank=5 # embedding rank, min 3
 vo_size=len(volary)
 
 weights = array((rank,vo_size,2), 1)
@@ -34,7 +35,7 @@ debug = array((vo_size,2))
 output.cpu_array[0] = mbedin[string[0]]
 
 # Create out-of-order queue after SVM allocations
-queue = opencl.CommandQueue(coext, properties=opencl.command_queue_properties.OUT_OF_ORDER_EXEC_MODE_ENABLE)
+queue = opencl.CommandQueue(coext) #properties=opencl.command_queue_properties.OUT_OF_ORDER_EXEC_MODE_ENABLE
 
 # lower bound: 1.004 - upper bound: 200
 alpha = 1.5
@@ -134,11 +135,11 @@ kernel void infer (global half* _weights, global int* output)
         temporary[locl1][locl0] = weights[locl0][output[n]][0] * weights[locl0][locl1][1];
         {irloop}
         if (!locl0 && locl1 < {next_power_of_2 - vo_size})
-            f[0][{vo_size}+locl1] = 0;
+            entmx[0][{vo_size}+locl1] = 0;
         barrier(CLK_LOCAL_MEM_FENCE);
         if (!locl0 && locl1%2 == 0)
-            reduction_data[0][locl1] = f[0][locl1] + f[0][locl1+1],
-            samples[locl1] = random[n] * reduction_data[0][locl1] < f[0][locl1] ? locl1 : locl1+1;
+            reduction_data[0][locl1] = entmx[0][locl1] + entmx[0][locl1+1],
+            samples[locl1] = random[n] * reduction_data[0][locl1] < entmx[0][locl1] ? locl1 : locl1+1;
         //{( depth := ceil(log2(vo_size))-1 )}
         {"".join(f"""
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -161,7 +162,7 @@ kernel void loss (global half* _weights, char input, char correct, global half* 
     // alpha-entmax loss
     local half array[{vo_size}];
     if (!locl0)
-        array[locl1] = f[0][locl1] * scors[locl1] / {alpha-1}h + (f[0][locl1] - pow(f[0][locl1], {alpha}h)) / {alpha*(alpha-1)};
+        array[locl1] = entmx[0][locl1] * scors[locl1] / {alpha-1}h + (entmx[0][locl1] - pow(entmx[0][locl1], {alpha}h)) / {alpha*(alpha-1)};
     barrier(CLK_LOCAL_MEM_FENCE);
     {reduce("array", "0.0h", "add", "locl0==0")}
     if (!thd_n)
@@ -179,11 +180,11 @@ kernel void train (global half* _weights, char input, char correct, global half*
 
     local half z_gradient[{vo_size}]; local half w1i_gradient[{rank}][{next_power_of_2}];
     if (!locl0)
-        z_gradient[locl1] = f[0][locl1] - (locl1==coect),
-        debug[locl1][0] = f[0][locl1];
+        z_gradient[locl1] = entmx[0][locl1] - (locl1==correct),
+        debug[locl1][0] = entmx[0][locl1];
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    #define learning_rate 0.3h
+    #define learning_rate 0.06h
     w1i_gradient[locl0][locl1] = z_gradient[locl1] * weights[locl0][locl1][1];
     weights[locl0][locl1][1] -= z_gradient[locl1] * weights[locl0][input][0] * learning_rate;
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -193,7 +194,7 @@ kernel void train (global half* _weights, char input, char correct, global half*
 }}
 """
 
-print(kerns)
+#print(kerns)
 print("building kernels...")
 prg = opencl.Program(coext, kerns).build()
 infer = prg.infer
@@ -203,26 +204,40 @@ train = prg.train
 print(f"vocabulary: *{volary}*")
 
 earst=0 #early stop
-for _ in range(777):
+enqueue_batch=4
+epoch=4444
+for _ in range(epoch//enqueue_batch):
+    #train batch
+    for _ in range(enqueue_batch):
+        for ipt,correct in random.sample([string[nex] + string[(nex+1)%len(string)] for nex in range(len(string))], len(string)):
+            train(queue, thdns, None, weights, clypes.char(mbedin[ipt]), clypes.char(mbedin[correct]), debug)
+    
+    #observe loss
     losses = []
-    for ipt,correct in random.sample([string[nex] + string[(nex+1)%len(string)] for nex in range(len(string))], len(string)):
+    for ipt,correct in [string[nex] + string[(nex+1)%len(string)] for nex in range(len(string))]:
         loss(queue, thdns, None, weights, clypes.char(mbedin[ipt]), clypes.char(mbedin[correct]), error)
-        train(queue, thdns, None, weights, clypes.char(mbedin[ipt]), clypes.char(mbedin[correct]), debug)
         queue.finish()
         losses.append(error.cpu_array[0])
+
+    #sample output
     infer(queue, thdns, None, weights, output).wait()
     decoded = ''.join(volary[output.cpu_array[i]] for i in range(opt_length+1))
     print(f"decoded output sequence: {decoded} error:{sum(losses)}")
-    if all(lossv < -4 for lossv in losses):
+
+    #early stop
+    if all(lossv < -5 for lossv in losses):
         earst=1
-        print("Training complete.")
-        break
-        print(f"vocabulary: *{volary}*")
         for nex in range(len(string)):
             train(queue, thdns, None, weights, clypes.char(mbedin[string[nex]]), clypes.char(mbedin[string[(nex+1)%len(string)]]), debug).wait()
             print(f"train Debug: \n{debug.cpu_array}")
+        print(f"vocabulary: *{volary}*")
+        print("Early stop triggered.")
+        break
+#show debug if all epochs are done but early stop is not triggered (loss is still high)
 if not earst:
-    print(f"vocabulary: *{volary}*")
     for nex in range(len(string)):
         train(queue, thdns, None, weights, clypes.char(mbedin[string[nex]]), clypes.char(mbedin[string[(nex+1)%len(string)]]), debug).wait()
         print(f"train Debug: \n{debug.cpu_array}")
+    print(f"vocabulary: *{volary}*")
+    print("Early stop not triggered, but epochs are done.")
+
